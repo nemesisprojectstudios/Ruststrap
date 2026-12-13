@@ -79,13 +79,21 @@ pub fn tune_allocator() {
 /// * pin the mmap threshold at 256 KiB. glibc otherwise adapts it upward
 ///   whenever a large block is freed (up to 32 MiB), so big job buffers get
 ///   recycled from the heap instead of returned; pinned, every allocation
-///   over 256 KiB is its own mapping and disappears on free.
+///   over 256 KiB is its own mapping and disappears on free. The trim
+///   threshold stays at its 128 KiB default so the heap top is handed back
+///   just as eagerly as before.
+/// * opt this process out of transparent huge pages. Arena regions are
+///   64 MiB-aligned, and on THP=always systems khugepaged collapses their
+///   sparse heap into 2 MiB pages - a few MiB of lightly used heap then
+///   shows up as fully resident huge pages, a stable RSS jump. 4 KiB pages
+///   only pay for what is touched; a no-op on THP=madvise systems.
 ///
 /// Explicit MALLOC_* environment variables win over these defaults.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub fn tune_allocator() {
-    // SAFETY: mallopt only adjusts allocator parameters; any thread may call
-    // it, and the process is single-threaded at this point.
+    // SAFETY: mallopt only adjusts allocator parameters, and prctl with
+    // PR_SET_THP_DISABLE only changes huge-page policy for this process;
+    // any thread may call either, and the process is single-threaded here.
     unsafe {
         if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
             libc::mallopt(libc::M_ARENA_MAX, 2);
@@ -94,9 +102,22 @@ pub fn tune_allocator() {
             libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
         }
         if std::env::var_os("MALLOC_TRIM_THRESHOLD_").is_none() {
-            libc::mallopt(libc::M_TRIM_THRESHOLD, 256 * 1024);
+            libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
+        }
+        if prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) == 0 {
+            logger::info("Memory: transparent huge pages disabled for this process");
         }
     }
+}
+
+/// PR_SET_THP_DISABLE from linux/prctl.h; not exported by libc for
+/// desktop gnu targets.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const PR_SET_THP_DISABLE: std::ffi::c_int = 41;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" {
+    fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
 }
 
 #[cfg(not(any(windows, all(target_os = "linux", target_env = "gnu"))))]
@@ -105,16 +126,19 @@ pub fn tune_allocator() {}
 /// Aggregates /proc/self/smaps RSS by mapping path, largest first. The way
 /// to answer "what is the rest of the RSS?" on Linux: the graphics driver,
 /// shared libraries and heap show up separately, and shared pages (counted
-/// by `ps`) can be told apart from private ones.
+/// by `ps`) can be told apart from private ones. Streams the file line by
+/// line so parsing itself never holds a copy of it.
 #[cfg(target_os = "linux")]
 fn smaps_top(limit: usize) -> Vec<(String, u64)> {
     use std::collections::HashMap;
-    let Ok(text) = std::fs::read_to_string("/proc/self/smaps") else {
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open("/proc/self/smaps") else {
         return Vec::new();
     };
     let mut by_name: HashMap<String, u64> = HashMap::new();
     let mut current = String::from("[anon]");
-    for line in text.lines() {
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(line) = line else { break };
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() >= 5
             && fields[0].contains('-')
@@ -135,6 +159,27 @@ fn smaps_top(limit: usize) -> Vec<(String, u64)> {
     rows.sort_by_key(|(_, kb)| std::cmp::Reverse(*kb));
     rows.truncate(limit);
     rows
+}
+
+/// Reads /proc/self/smaps_rollup: (RSS, private) in kB. Private memory is
+/// what this process would free if it exited - the honest figure shared
+/// libraries and the GPU driver inflate out of `ps`'s RSS.
+#[cfg(target_os = "linux")]
+fn rollup_kb() -> Option<(u64, u64)> {
+    use std::io::BufRead;
+    let file = std::fs::File::open("/proc/self/smaps_rollup").ok()?;
+    let (mut rss, mut private) = (0u64, 0u64);
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(line) = line else { break };
+        let mut fields = line.split_whitespace();
+        match (fields.next(), fields.next().and_then(|v| v.parse().ok())) {
+            (Some("Rss:"), Some(kb)) => rss = kb,
+            (Some("Private_Clean:"), Some(kb)) => private += kb,
+            (Some("Private_Dirty:"), Some(kb)) => private += kb,
+            _ => {}
+        }
+    }
+    Some((rss, private))
 }
 
 /// How much of this process is in RAM right now (its working set), in MB.
@@ -224,6 +269,25 @@ fn trim_working_set() {
 #[cfg(not(any(windows, all(target_os = "linux", target_env = "gnu"))))]
 fn trim_working_set() {}
 
+/// One-line memory figure for log messages: RSS plus private memory where
+/// available (Linux), the working set otherwise.
+#[cfg(target_os = "linux")]
+fn memory_now() -> String {
+    match rollup_kb() {
+        Some((rss, private)) => format!(
+            "RSS {} MB, private {} MB",
+            rss / 1024,
+            private / 1024
+        ),
+        None => format!("working set {} MB", working_set_mb()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn memory_now() -> String {
+    format!("working set {} MB", working_set_mb())
+}
+
 /// First trim shortly after the window and its graphics come up: loading
 /// the graphics driver touches memory nothing touches again. Runs on a
 /// thread of its own so the first frame never waits for it. On Linux the
@@ -239,8 +303,8 @@ pub fn trim_after_graphics_setup() {
             #[cfg(target_os = "linux")]
             {
                 logger::info(&format!(
-                    "Memory: working set after start-up trim: {} MB",
-                    working_set_mb()
+                    "Memory: after start-up trim, {}",
+                    memory_now()
                 ));
                 for (name, kb) in smaps_top(8) {
                     logger::info(&format!("Memory: {kb:>6} kB {name}"));
@@ -274,11 +338,10 @@ pub fn start_idle_releaser() {
                 }
                 idle_ticks += 1;
                 if idle_ticks.is_multiple_of(RELEASE_EVERY) {
-                    let before = working_set_mb();
                     release_unused_memory();
                     logger::info(&format!(
-                        "Memory: released unused pages (working set {before} -> {} MB)",
-                        working_set_mb()
+                        "Memory: released unused pages, {}",
+                        memory_now()
                     ));
                 }
             }
@@ -329,5 +392,14 @@ mod tests {
                 && (name.contains(".so") || name.starts_with('['))));
         let total: u64 = rows.iter().map(|(_, kb)| kb).sum();
         assert!(total > 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rollup_reports_rss_and_private() {
+        let (rss, private) = rollup_kb().expect("smaps_rollup readable");
+        assert!(rss > 0);
+        assert!(private > 0 && private <= rss);
+        assert!(!memory_now().is_empty());
     }
 }
