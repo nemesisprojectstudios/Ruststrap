@@ -190,6 +190,83 @@ are invisible until someone leaves the app open for days.
   number, `SetProcessWorkingSetSize(-1, -1)` after idle is the honest tool
   (pages return via soft faults when needed).
 
+## Linux specifics (glibc)
+
+Linux adds its own set of traps; Ruststrap v0.3.3 added all of these after
+v0.3.2's `malloc_trim` alone changed nothing there.
+
+### 1. Cap the glibc per-thread arenas
+
+glibc's malloc gives every thread that allocates its own **arena** — a
+64 MiB-aligned region that manages its memory independently and holds its
+freed blocks for itself — up to 8 x CPU count of them. Threads then
+fragment across arenas (arena 2 cannot borrow arena 1's free 300 MB) and
+RSS ratchets up while the heap looks mostly free. This is why v0.3.2's
+`malloc_trim` alone did nothing on Linux: `malloc_trim(0)` only reaches the
+main arena and mmap'd chunks.
+
+Fix, as early as possible in `main()` **before any thread exists** (later
+it has no effect):
+
+```rust
+unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
+```
+
+Real-world reports (Ruby/Sidekiq, JVM containers, Go FFI, a Qt weather
+app) consistently save tens to hundreds of MiB on threaded programs. The
+cost is lock contention on native allocations; only measurable for hot
+multi-threaded allocation loops, not for IO-bound workers. Respect a
+user-set `MALLOC_ARENA_MAX` env var (skip the call if set).
+
+### 2. Pin the mmap/trim thresholds
+
+glibc's mmap threshold is **dynamic by default**: whenever a block larger
+than the current threshold is freed, the threshold ratchets up to that
+block's size (up to 32 MiB), so big one-off buffers get recycled from the
+heap instead of returned to the OS. Pinning it disables the adaptation:
+
+```rust
+unsafe {
+    libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
+    libc::mallopt(libc::M_TRIM_THRESHOLD, 256 * 1024);
+}
+```
+
+Every allocation over 256 KiB becomes its own `mmap` and disappears on
+free — ideal for bursty jobs (downloads, archives). Respect
+`MALLOC_MMAP_THRESHOLD_` / `MALLOC_TRIM_THRESHOLD_` env vars too.
+
+### 3. Measure private memory, not RSS
+
+`ps -o rss` counts shared pages: the graphics driver (Mesa/llvmpipe can be
+ten of MiB), libc, wayland/X11 client libs, fontconfig are mapped into
+every GPU app and counted N times by RSS. That is why heavy peers look
+"worse" than their real footprint and why a GPU app "gains" nothing from
+allocator work that targets only the heap. Use:
+
+* `smem -P <name>` (USS column = private, the honest number), or
+* `/proc/<pid>/smaps_rollup` → `Private_Clean + Private_Dirty`.
+
+### 4. Diagnose with /proc/self/smaps
+
+When a number is still high, break it down instead of guessing: aggregate
+`Rss:` per mapping path (`/proc/<pid>/smaps`, one `Rss:` line per mapping,
+sum by path) and log the top 8. Ruststrap does this once, 1.5 s after
+start-up, so every log file carries the breakdown. Typical result for an
+idle glow app: the biggest entries are `libGL`/Mesa/driver DRI files and
+shared libs, not the heap.
+
+### 5. Smaller extras
+
+* Transparent huge pages (THP=always systems) can inflate RSS ~2 MiB per
+  touched region; `prctl(PR_SET_THP_DISABLE, 1)` opts the process out.
+  Only worth it if smaps shows large `anon` pages; harmless to skip.
+* jemalloc (`background_thread`, `dirty_decay_ms=0,muzzy_decay_ms=0`) is
+  the heavier alternative to arena capping; it costs a C build dependency
+  and was not needed after §1/§2. Keep as a last resort.
+* musl (Alpine) has no arenas and no `mallopt`; guard everything with
+  `cfg(all(target_os = "linux", target_env = "gnu"))`.
+
 ## Copy-paste checklist for new sessions
 
 1. `main()` first line: allocator tuning (Windows) — §1.
@@ -201,4 +278,7 @@ are invisible until someone leaves the app open for days.
 7. Repaint only while something is happening, ≥300 ms apart — §7.
 8. Streaming downloads, no per-frame large clones — §8.
 9. Release profile `opt-level = "s"`, LTO, strip — §9.
-10. Verify at the four checkpoints above; log working set at each release.
+10. Linux/glibc: `mallopt(M_ARENA_MAX, 2)` + pinned mmap/trim thresholds
+    before any thread; measure with smem USS, diagnose with smaps — see the
+    Linux specifics section.
+11. Verify at the four checkpoints above; log working set at each release.

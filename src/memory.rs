@@ -68,8 +68,74 @@ pub fn tune_allocator() {
     }
 }
 
-#[cfg(not(windows))]
+/// glibc malloc tuning, set before any thread exists (after that it has no
+/// effect):
+///
+/// * cap the per-thread arenas at 2. glibc defaults to 8 x CPU count, each
+///   arena a 64 MiB-aligned region that holds its freed memory for itself;
+///   threads then fragment across arenas and RSS ratchets up while the heap
+///   looks mostly free. Two arenas keep Ruststrap's few worker threads
+///   sharing one pool, so `malloc_trim` in the idle releaser reaches it.
+/// * pin the mmap threshold at 256 KiB. glibc otherwise adapts it upward
+///   whenever a large block is freed (up to 32 MiB), so big job buffers get
+///   recycled from the heap instead of returned; pinned, every allocation
+///   over 256 KiB is its own mapping and disappears on free.
+///
+/// Explicit MALLOC_* environment variables win over these defaults.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn tune_allocator() {
+    // SAFETY: mallopt only adjusts allocator parameters; any thread may call
+    // it, and the process is single-threaded at this point.
+    unsafe {
+        if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+        }
+        if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
+        }
+        if std::env::var_os("MALLOC_TRIM_THRESHOLD_").is_none() {
+            libc::mallopt(libc::M_TRIM_THRESHOLD, 256 * 1024);
+        }
+    }
+}
+
+#[cfg(not(any(windows, all(target_os = "linux", target_env = "gnu"))))]
 pub fn tune_allocator() {}
+
+/// Aggregates /proc/self/smaps RSS by mapping path, largest first. The way
+/// to answer "what is the rest of the RSS?" on Linux: the graphics driver,
+/// shared libraries and heap show up separately, and shared pages (counted
+/// by `ps`) can be told apart from private ones.
+#[cfg(target_os = "linux")]
+fn smaps_top(limit: usize) -> Vec<(String, u64)> {
+    use std::collections::HashMap;
+    let Ok(text) = std::fs::read_to_string("/proc/self/smaps") else {
+        return Vec::new();
+    };
+    let mut by_name: HashMap<String, u64> = HashMap::new();
+    let mut current = String::from("[anon]");
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 5
+            && fields[0].contains('-')
+            && fields[1]
+                .chars()
+                .all(|c| matches!(c, 'r' | 'w' | 'x' | 's' | 'p' | '-'))
+        {
+            current = fields
+                .get(5)
+                .map(|p| (*p).to_string())
+                .unwrap_or_else(|| "[anon]".into());
+        } else if fields.first() == Some(&"Rss:") {
+            let kb: u64 = fields.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+            *by_name.entry(current.clone()).or_default() += kb;
+        }
+    }
+    let mut rows: Vec<(String, u64)> = by_name.into_iter().collect();
+    rows.sort_by_key(|(_, kb)| std::cmp::Reverse(*kb));
+    rows.truncate(limit);
+    rows
+}
 
 /// How much of this process is in RAM right now (its working set), in MB.
 /// 0 when the platform query is unavailable.
@@ -160,7 +226,9 @@ fn trim_working_set() {}
 
 /// First trim shortly after the window and its graphics come up: loading
 /// the graphics driver touches memory nothing touches again. Runs on a
-/// thread of its own so the first frame never waits for it.
+/// thread of its own so the first frame never waits for it. On Linux the
+/// post-trim working set is broken down by mapping once, so the log shows
+/// what the RSS actually consists of (driver, shared libraries, heap...).
 pub fn trim_after_graphics_setup() {
     std::thread::Builder::new()
         .name("ruststrap-trim".into())
@@ -168,6 +236,16 @@ pub fn trim_after_graphics_setup() {
         .spawn(|| {
             std::thread::sleep(Duration::from_millis(1500));
             release_unused_memory();
+            #[cfg(target_os = "linux")]
+            {
+                logger::info(&format!(
+                    "Memory: working set after start-up trim: {} MB",
+                    working_set_mb()
+                ));
+                for (name, kb) in smaps_top(8) {
+                    logger::info(&format!("Memory: {kb:>6} kB {name}"));
+                }
+            }
         })
         .ok();
 }
@@ -232,5 +310,24 @@ mod tests {
     #[test]
     fn release_is_safe_to_call() {
         release_unused_memory();
+    }
+
+    #[test]
+    fn allocator_tuning_is_safe_to_call() {
+        tune_allocator();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn smaps_report_names_libraries_and_totals_sane() {
+        let rows = smaps_top(8);
+        assert!(!rows.is_empty());
+        assert!(rows.len() <= 8);
+        assert!(rows
+            .iter()
+            .any(|(name, kb)| !kb.to_string().is_empty()
+                && (name.contains(".so") || name.starts_with('['))));
+        let total: u64 = rows.iter().map(|(_, kb)| kb).sum();
+        assert!(total > 0);
     }
 }
