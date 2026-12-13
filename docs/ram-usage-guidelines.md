@@ -228,9 +228,12 @@ heap instead of returned to the OS. Pinning it disables the adaptation:
 ```rust
 unsafe {
     libc::mallopt(libc::M_MMAP_THRESHOLD, 256 * 1024);
-    libc::mallopt(libc::M_TRIM_THRESHOLD, 256 * 1024);
+    libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024); // glibc's default
 }
 ```
+
+Do not raise `M_TRIM_THRESHOLD` above its 128 KiB default: a higher value
+only retains a bigger free tail at the heap top before auto-trim.
 
 Every allocation over 256 KiB becomes its own `mmap` and disappears on
 free — ideal for bursty jobs (downloads, archives). Respect
@@ -258,9 +261,13 @@ shared libs, not the heap.
 
 ### 5. Smaller extras
 
-* Transparent huge pages (THP=always systems) can inflate RSS ~2 MiB per
-  touched region; `prctl(PR_SET_THP_DISABLE, 1)` opts the process out.
-  Only worth it if smaps shows large `anon` pages; harmless to skip.
+* Transparent huge pages: on THP=always systems, khugepaged collapses
+  sparse heap regions (arena mmap areas are 64 MiB-aligned) into fully
+  resident 2 MiB pages - a *stable* RSS jump of several MiB that nothing
+  else explains. Opt the process out right after the mallopt calls:
+  `prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0)`. No-op on THP=madvise systems.
+  Ruststrap v0.3.3 rev 2 measured exactly this symptom (+1-9 MB stable
+  after the arena cap) and fixed it this way.
 * jemalloc (`background_thread`, `dirty_decay_ms=0,muzzy_decay_ms=0`) is
   the heavier alternative to arena capping; it costs a C build dependency
   and was not needed after §1/§2. Keep as a last resort.
