@@ -41,6 +41,46 @@ pub fn is_allowlisted(name: &str) -> bool {
     ALLOWLIST.contains(&name)
 }
 
+/// Parses a pasted or imported FastFlags JSON document leniently.
+///
+/// Plain whitespace differences (empty lines, any indent widths, CRLF) are
+/// valid JSON that `serde_json` accepts directly; the fallbacks cover what
+/// real-world exports add on top:
+///
+/// * a UTF-8 BOM, as written by PowerShell and some editors;
+/// * `//` and `/* */` comments (Froststrap-style configs);
+/// * trailing commas before `}` / `]`;
+/// * a `{ "fflags": { ... } }` wrapper, as in Sober's config.json.
+///
+/// Returns the flag map, or None when the text is not a JSON object of flags
+/// after all of that.
+pub fn parse_import(text: &str) -> Option<Map<String, Value>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let as_flags = |value: Value| -> Option<Map<String, Value>> {
+        match value {
+            Value::Object(map) => Some(map),
+            _ => None,
+        }
+    };
+    let unwrap_flags = |map: Map<String, Value>| -> Map<String, Value> {
+        match map.get("fflags") {
+            Some(Value::Object(inner)) if !inner.is_empty() => inner.clone(),
+            _ => map,
+        }
+    };
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        return as_flags(value).map(unwrap_flags);
+    }
+    let no_comments = crate::sober::strip_json_comments(text);
+    if let Ok(value) = serde_json::from_str::<Value>(&no_comments) {
+        return as_flags(value).map(unwrap_flags);
+    }
+    serde_json::from_str::<Value>(&crate::sober::strip_trailing_commas(&no_comments))
+        .ok()
+        .and_then(as_flags)
+        .map(unwrap_flags)
+}
+
 /// Froststrap-compatible flag profile storage: one JSON flag map per file,
 /// named after the profile, under SavedFlagProfiles in the config root.
 fn profiles_dir(paths: &Paths) -> PathBuf {
@@ -258,6 +298,61 @@ mod tests {
 
     fn json_bool() -> Value {
         Value::Bool(false)
+    }
+
+    #[test]
+    fn import_accepts_plain_formatting_differences() {
+        let plain = r#"{"FFlagDebugSkyGray": "True"}"#;
+        // empty lines among the entries, uneven indents, CRLF, trailing newline
+        let loose = "\n\r\n{\n\r\n   \t\r\n    \"FFlagDebugSkyGray\": \"True\",\n\r\n\r\n}\n";
+        assert_eq!(parse_import(loose), parse_import(plain));
+        // 3-space indents only
+        assert_eq!(
+            parse_import("{\n   \"FFlagDebugSkyGray\": \"True\"\n}\n").unwrap()["FFlagDebugSkyGray"],
+            Value::String("True".into())
+        );
+    }
+
+    #[test]
+    fn import_strips_bom() {
+        assert_eq!(
+            parse_import("\u{feff}\n{\n  \"FFlagDebugSkyGray\": \"True\"\n}\n"),
+            parse_import("{\"FFlagDebugSkyGray\": \"True\"}")
+        );
+    }
+
+    #[test]
+    fn import_tolerates_comments_and_trailing_commas() {
+        let text = "// Froststrap export\n{\n  /* block */\n  \"FFlagDebugSkyGray\": \"True\", // kept\n  \"FIntFRMMaxGrassDistance\": \"200\",\n}";
+        let map = parse_import(text).unwrap();
+        assert_eq!(map.len(), 2);
+        let trailing = "{\n  \"FFlagDebugSkyGray\": \"True\",\n}\n";
+        assert_eq!(parse_import(trailing).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn import_unwraps_sober_fflags_object() {
+        let sober = r#"{
+  "api": "https://example.invalid",
+  "fflags": {
+    "FFlagDebugSkyGray": true
+  }
+}"#;
+        let map = parse_import(sober).unwrap();
+        assert_eq!(map.get("FFlagDebugSkyGray"), Some(&Value::Bool(true)));
+        assert!(!map.contains_key("api"));
+        // an fflags key that is not an object is just an ordinary flag
+        let plain = r#"{ "fflags": "True" }"#;
+        assert_eq!(parse_import(plain).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn import_still_rejects_non_flag_documents() {
+        assert!(parse_import("[\"FFlagDebugSkyGray\"]").is_none());
+        assert!(parse_import("\"just a string\"").is_none());
+        assert!(parse_import("{ broken").is_none());
+        assert!(parse_import("").is_none());
+        assert!(parse_import("\u{feff}{ broken").is_none());
     }
 
     #[test]

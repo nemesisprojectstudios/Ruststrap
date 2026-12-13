@@ -87,7 +87,7 @@ pub fn base_settings_file(paths: &Paths) -> PathBuf {
 
 /// Strips `//` and `/* */` comments outside JSON strings, like Froststrap's
 /// `ReadCommentHandling.Skip` for the same file.
-fn strip_json_comments(text: &str) -> String {
+pub(crate) fn strip_json_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut in_string = false;
@@ -136,7 +136,7 @@ fn strip_json_comments(text: &str) -> String {
 }
 
 /// Drops commas directly before `}` / `]`, like Froststrap's `AllowTrailingCommas`.
-fn strip_trailing_commas(text: &str) -> String {
+pub(crate) fn strip_trailing_commas(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut in_string = false;

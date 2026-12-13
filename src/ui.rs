@@ -18,6 +18,7 @@ use crate::fastflags;
 use crate::gbs;
 use crate::http::Http;
 use crate::logger;
+use crate::memory;
 use crate::packages;
 use crate::paths::{self, DEFAULT_CHANNEL};
 use crate::progress;
@@ -87,6 +88,10 @@ const TILE_INNER_GAP: f32 = 4.0;
 type TileBody<A> = Box<dyn Fn(&mut egui::Ui, &mut A)>;
 
 pub fn run(ctx: Ctx) {
+    // the graphics driver's set-up peak is handed back while the first
+    // frame is still being drawn; see memory::trim_after_graphics_setup
+    memory::trim_after_graphics_setup();
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([820.0, 580.0])
@@ -532,26 +537,32 @@ impl RuststrapApp {
         let tx = self.tx.clone();
         let shared = self.shared.clone();
         let busy = self.busy.clone();
-        std::thread::spawn(move || {
-            progress::set(title);
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                work(&shared, &tx);
-            }));
-            if result.is_err() {
-                logger::error(&format!("{title} crashed (panic)"));
-            }
-            progress::clear();
-            busy.store(false, Ordering::SeqCst);
-        });
+        // job threads need no reserve beyond their work: 512 KiB covers the
+        // 128 KiB download buffers with room for the call stack
+        let _ = std::thread::Builder::new()
+            .name(title.into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let _busy = memory::BusyGuard::new();
+                progress::set(title);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    work(&shared, &tx);
+                }));
+                if result.is_err() {
+                    logger::error(&format!("{title} crashed (panic)"));
+                }
+                progress::clear();
+                busy.store(false, Ordering::SeqCst);
+            });
     }
 
     fn launch_job(&mut self, mode: LaunchMode, force: bool, pin: Option<String>) {
         self.spawn_job("Launching Roblox", move |shared, _| {
             let outcome = match shared.lock() {
                 Ok(mut guard) => {
-                    let http = Http::new();
+                    let http = Http::shared();
                     let mut bootstrapper = Bootstrapper::new(
-                        &http,
+                        http,
                         &mut guard,
                         mode,
                         String::new(),
@@ -604,7 +615,7 @@ impl RuststrapApp {
     /// Compares this build's version against the latest GitHub release tag.
     fn check_app_version_job(&mut self) {
         self.spawn_job("Checking Ruststrap version", move |_, tx| {
-            let http = Http::new();
+            let http = Http::shared();
             let latest = http
                 .get_json_checked::<serde_json::Value>(
                     "https://api.github.com/repos/nemesisprojectstudios/Ruststrap/releases/latest",
@@ -624,7 +635,7 @@ impl RuststrapApp {
 
     fn check_versions_job(&mut self) {
         self.spawn_job("Checking versions", move |shared, tx| {
-            let http = Http::new();
+            let http = Http::shared();
             let guard = match shared.lock() {
                 Ok(g) => g,
                 Err(e) => {
@@ -639,7 +650,7 @@ impl RuststrapApp {
                     &guard.settings.player_channel
                 };
                 match crate::deployment::get_client_version(
-                    &http,
+                    http,
                     &guard.settings,
                     channel,
                     crate::packages::binary_type(is_studio),
@@ -662,7 +673,7 @@ impl RuststrapApp {
     /// type; on Linux the player is Sober's, so only Studio is probed there.
     fn check_user_channels_job(&mut self) {
         self.spawn_job("Checking user channels", move |shared, tx| {
-            let http = Http::new();
+            let http = Http::shared();
             let guard = match shared.lock() {
                 Ok(g) => g,
                 Err(e) => {
@@ -680,7 +691,7 @@ impl RuststrapApp {
                 } else {
                     crate::sober::ROBLOX_BINARY_TYPE
                 };
-                crate::deployment::get_user_channel(&http, &guard.settings, binary)
+                crate::deployment::get_user_channel(http, &guard.settings, binary)
             };
             let player = decode(false);
             let studio = decode(true);
@@ -695,7 +706,7 @@ impl RuststrapApp {
     /// info; Sober's own channel comes from the user-channel job.
     fn probe_channels_job(&mut self) {
         self.spawn_job("Probing channels", move |shared, tx| {
-            let http = Http::new();
+            let http = Http::shared();
             let domain = shared
                 .lock()
                 .ok()
@@ -709,7 +720,7 @@ impl RuststrapApp {
             let mut probes = Vec::new();
             for channel in KNOWN_CHANNELS {
                 match crate::deployment::get_client_version(
-                    &http,
+                    http,
                     &settings,
                     channel,
                     crate::deployment::CHANNEL_PROBE_BINARY,
@@ -2780,13 +2791,9 @@ fn version_row(ui: &mut egui::Ui, label: &str, installed: &str, latest: Option<&
 }
 
 fn parse_flags_json(text: &str) -> Option<(serde_json::Map<String, Value>, usize)> {
-    match serde_json::from_str::<Value>(text) {
-        Ok(Value::Object(map)) => {
-            let count = map.len();
-            Some((map, count))
-        }
-        _ => None,
-    }
+    let map = fastflags::parse_import(text)?;
+    let count = map.len();
+    Some((map, count))
 }
 
 /// Lays out groups as equal-sized tiles, wrapping by the available width.

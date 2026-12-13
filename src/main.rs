@@ -28,6 +28,7 @@ mod launch;
 mod lock;
 mod logger;
 mod manifest;
+mod memory;
 mod packages;
 mod paths;
 mod processes;
@@ -226,6 +227,9 @@ Ruststrap config directory (see README.md).",
 }
 
 fn main() {
+    // allocator settings must land before anything allocates much
+    memory::tune_allocator();
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let parsed = match parse_args(&args) {
         Ok(parsed) => parsed,
@@ -256,6 +260,7 @@ fn main() {
 
     if parsed.ui {
         info("Opening UI");
+        memory::start_idle_releaser();
         ui::run(ctx);
         return;
     }
@@ -271,9 +276,9 @@ fn main() {
     info(&format!("Launch args: {payload}"));
 
     let mut ctx_boxed = ctx;
-    let http = http::Http::new();
+    let http = http::Http::shared();
     let mut bootstrapper = Bootstrapper::new(
-        &http,
+        http,
         &mut ctx_boxed,
         parsed.mode,
         payload,

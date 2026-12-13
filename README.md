@@ -55,8 +55,11 @@ src/
   manifest.rs      package manifest parsing / zip extraction
   packages.rs      download (parallel workers), extraction, modifications, cleanup
   gamejoin.rs      launch URI parsing / Sober URI translation
-  fastflags.rs     ClientAppSettings.json management, allowlist, profiles
+  fastflags.rs     ClientAppSettings.json management, allowlist, profiles,
+                   lenient flags-JSON import (BOM/comments/trailing commas)
   rejoin.rs        auto-rejoin after disconnects (client-log evidence)
+  memory.rs        allocator tuning + idle memory release (see
+                   docs/ram-usage-guidelines.md)
   registry.rs      Windows-only HKCU registration
   sober.rs         Linux Player (Sober) flow
   stock.rs         Windows Player stock-install flow (winget-managed Roblox)
@@ -73,7 +76,7 @@ src/
   ui.rs            egui window (Home / Fast Flags / Settings / About)
 ```
 
-Dependencies beyond the CLI set: `eframe`/`egui` (glow renderer, no wgpu) for the window, `rfd` (portal backend on Linux, native dialogs on Windows) for file pickers, and — on Windows — `mimalloc` as the global allocator to keep the egui allocation churn out of resident memory (Linux keeps the system allocator, which measured better).
+Dependencies beyond the CLI set: `eframe`/`egui` (glow renderer, no wgpu) for the window, `rfd` (portal backend on Linux, native dialogs on Windows) for file pickers, and — on Windows — `mimalloc` as the global allocator to keep the egui allocation churn out of resident memory (Linux keeps the system allocator, which measured better). `docs/ram-usage-guidelines.md` documents the memory-hygiene setup (idle release, start-up trim) that keeps the working set small on both platforms.
 
 ## Building
 

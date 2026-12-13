@@ -22,6 +22,14 @@ impl Default for Http {
 }
 
 impl Http {
+    /// The one process-wide agent: reusing it keeps a single connection pool
+    /// (each pool holds idle sockets plus their TLS session buffers) instead
+    /// of one per job.
+    pub fn shared() -> &'static Http {
+        static SHARED: std::sync::OnceLock<Http> = std::sync::OnceLock::new();
+        SHARED.get_or_init(Http::new)
+    }
+
     pub fn new() -> Http {
         Http {
             agent: ureq::AgentBuilder::new()
