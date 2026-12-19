@@ -10,12 +10,80 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::logger;
 
+/// Linux Player backend: the launcher that runs Roblox on Linux. Windows uses
+/// the stock winget-managed client and ignores this setting; Studio is
+/// unaffected on every platform.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlayerBackend {
+    Sober,
+    Mocktail,
+    Nightcap,
+}
+
+impl PlayerBackend {
+    pub const ALL: [PlayerBackend; 3] = [
+        PlayerBackend::Sober,
+        PlayerBackend::Mocktail,
+        PlayerBackend::Nightcap,
+    ];
+
+    pub fn parse(text: &str) -> Option<PlayerBackend> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "sober" => Some(PlayerBackend::Sober),
+            "mocktail" => Some(PlayerBackend::Mocktail),
+            "nightcap" => Some(PlayerBackend::Nightcap),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PlayerBackend::Sober => "sober",
+            PlayerBackend::Mocktail => "mocktail",
+            PlayerBackend::Nightcap => "nightcap",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            PlayerBackend::Sober => "Sober",
+            PlayerBackend::Mocktail => "Mocktail",
+            PlayerBackend::Nightcap => "Nightcap",
+        }
+    }
+
+    pub fn flatpak_id(&self) -> &'static str {
+        match self {
+            PlayerBackend::Sober => crate::paths::SOBER_FLATPAK_ID,
+            PlayerBackend::Mocktail => "space.bigrat.mocktail",
+            PlayerBackend::Nightcap => "io.github.CoderDayton.nightcap",
+        }
+    }
+
+    /// Mocktail and Nightcap share one codebase: Nightcap is a patched Mocktail
+    /// fork that keeps the `mocktail` program and config paths.
+    pub fn is_mocktail_family(&self) -> bool {
+        matches!(self, PlayerBackend::Mocktail | PlayerBackend::Nightcap)
+    }
+
+    /// Stable index for fixed-size per-backend arrays (order of `ALL`).
+    pub fn slot(&self) -> usize {
+        match self {
+            PlayerBackend::Sober => 0,
+            PlayerBackend::Mocktail => 1,
+            PlayerBackend::Nightcap => 2,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct Settings {
     pub player_channel: String,
     pub studio_channel: String,
     pub roblox_domain: String,
+    /// Linux Player backend: "" (unset) | "sober" | "mocktail" | "nightcap"
+    pub player_backend: String,
     pub update_roblox: bool,
     pub static_directory: bool,
     pub max_thread_download: usize,
@@ -47,6 +115,13 @@ impl Settings {
             _ => ChannelChangeMode::Automatic,
         }
     }
+
+    /// The saved Linux Player backend, Sober when unset or unparsable.
+    /// Headless paths use this; the GUI uses `Ctx::player_backend` so a true
+    /// first launch can require an explicit choice.
+    pub fn player_backend_or_sober(&self) -> PlayerBackend {
+        PlayerBackend::parse(&self.player_backend).unwrap_or(PlayerBackend::Sober)
+    }
 }
 
 impl Default for Settings {
@@ -55,6 +130,7 @@ impl Default for Settings {
             player_channel: crate::paths::DEFAULT_CHANNEL.to_string(),
             studio_channel: crate::paths::DEFAULT_CHANNEL.to_string(),
             roblox_domain: crate::paths::ROBLOX_DOMAIN.to_string(),
+            player_backend: String::new(),
             update_roblox: true,
             static_directory: false,
             max_thread_download: 8,
@@ -223,6 +299,26 @@ impl Ctx {
             .map(String::as_str)
             .collect()
     }
+
+    /// Linux Player backend. A saved choice always wins. Installations that
+    /// predate the backend selector (already launched, nothing saved) keep
+    /// their current behavior: Sober. A true first launch returns None so the
+    /// UI can require an explicit choice.
+    pub fn player_backend(&self) -> Option<PlayerBackend> {
+        if !self.settings.player_backend.trim().is_empty() {
+            return PlayerBackend::parse(&self.settings.player_backend);
+        }
+        if self.state.is_first_launch {
+            None
+        } else {
+            Some(PlayerBackend::Sober)
+        }
+    }
+
+    /// Headless launches never block on a choice: unset means Sober.
+    pub fn player_backend_or_sober(&self) -> PlayerBackend {
+        self.player_backend().unwrap_or(PlayerBackend::Sober)
+    }
 }
 
 #[cfg(test)]
@@ -243,8 +339,57 @@ mod tests {
     }
 
     #[test]
-    fn channel_mode_parses() {
+    fn backend_resolution() {
+        assert_eq!(PlayerBackend::parse("Sober"), Some(PlayerBackend::Sober));
+        assert_eq!(
+            PlayerBackend::parse(" mocktail "),
+            Some(PlayerBackend::Mocktail)
+        );
+        assert_eq!(PlayerBackend::parse("nightcap"), Some(PlayerBackend::Nightcap));
+        assert_eq!(PlayerBackend::parse("stock"), None);
+        assert!(PlayerBackend::Mocktail.is_mocktail_family());
+        assert!(PlayerBackend::Nightcap.is_mocktail_family());
+        assert!(!PlayerBackend::Sober.is_mocktail_family());
+        assert_eq!(PlayerBackend::Nightcap.flatpak_id(), "io.github.CoderDayton.nightcap");
+
+        let mut ctx = Ctx {
+            settings: Settings::default(),
+            state: State::default(),
+            player_state: Default::default(),
+            studio_state: Default::default(),
+            settings_path: Default::default(),
+            state_path: Default::default(),
+            player_state_path: Default::default(),
+            studio_state_path: Default::default(),
+        };
+        // true first launch: no choice saved yet
+        assert_eq!(ctx.player_backend(), None);
+        assert_eq!(ctx.player_backend_or_sober(), PlayerBackend::Sober);
+        // existing install (already launched, nothing saved): stays on Sober
+        ctx.state.is_first_launch = false;
+        assert_eq!(ctx.player_backend(), Some(PlayerBackend::Sober));
+        // saved choice wins
+        ctx.settings.player_backend = "nightcap".to_string();
+        assert_eq!(ctx.player_backend(), Some(PlayerBackend::Nightcap));
+        ctx.settings.player_backend = "nonsense".to_string();
+        assert_eq!(ctx.player_backend(), None);
+    }
+
+    #[test]
+    fn settings_roundtrip_includes_backend() {
         let mut settings = Settings::default();
+        settings.player_backend = "mocktail".to_string();
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains("\"PlayerBackend\":\"mocktail\""));
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.player_backend, "mocktail");
+        // settings written before the selector exists still parse
+        let legacy: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.player_backend, "");
+    }
+
+    #[test]
+    fn channel_mode_parses() {        let mut settings = Settings::default();
         assert_eq!(settings.channel_mode(), ChannelChangeMode::Automatic);
         settings.channel_change_mode = "Prompt".into();
         assert_eq!(settings.channel_mode(), ChannelChangeMode::Prompt);

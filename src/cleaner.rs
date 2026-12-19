@@ -14,16 +14,26 @@ pub fn clean(paths: &Paths, settings: &crate::state::Settings) {
     if settings.cleaner_days == 0 {
         return;
     }
-    clean_now(paths, settings.cleaner_days);
+    let backend = if cfg!(windows) {
+        crate::state::PlayerBackend::Sober
+    } else {
+        settings.player_backend_or_sober()
+    };
+    clean_now(paths, settings.cleaner_days, backend);
 }
 
 /// A manual clean from the UI ignores the 0-day switch and uses 7 days by default.
-pub fn clean_now(paths: &Paths, days: u32) {
+pub fn clean_now(paths: &Paths, days: u32, backend: crate::state::PlayerBackend) {
     let roblox_logs = if cfg!(windows) {
         paths.roblox.join("logs")
     } else {
-        // Sober's client logs live in its flatpak data directory
-        crate::sober::data_dir(paths).join("data/sober/sober_logs")
+        match backend {
+            // Sober's client logs live in its flatpak data directory
+            crate::state::PlayerBackend::Sober => {
+                crate::sober::data_dir(paths).join("data/sober/sober_logs")
+            }
+            backend => crate::mocktail::logs_dir(backend),
+        }
     };
     let roblox_cache = if cfg!(windows) {
         std::env::temp_dir().join("Roblox")

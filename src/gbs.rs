@@ -7,14 +7,24 @@ use std::path::{Path, PathBuf};
 use crate::logger;
 use crate::paths::{self, Paths};
 use crate::sober;
+use crate::state::PlayerBackend;
 
 /// Location of Roblox's user settings (UserGameSettings), mirroring
-/// Froststrap's GBSEditor.FileLocation.
-pub fn file_location(paths: &Paths) -> PathBuf {
+/// Froststrap's GBSEditor.FileLocation. On Linux the location depends on the
+/// Player backend: Sober keeps a fixed path, while the Mocktail family runs
+/// the Android client, whose app-data layout is located by file name.
+pub fn file_location(paths: &Paths, backend: PlayerBackend) -> PathBuf {
     if cfg!(windows) {
         paths.roblox.join("GlobalBasicSettings_13.xml")
     } else {
-        sober::base_settings_file(paths)
+        match backend {
+            PlayerBackend::Sober => sober::base_settings_file(paths),
+            backend => crate::mocktail::find_in_android_data(backend, "GlobalBasicSettings_13.xml")
+                .unwrap_or_else(|| {
+                    crate::mocktail::android_data_dir(backend)
+                        .join("com.roblox.client/files/GlobalBasicSettings_13.xml")
+                }),
+        }
     }
 }
 
@@ -35,8 +45,8 @@ fn is_user_game_settings(raw: &str) -> bool {
 impl Gbs {
     /// Loads the file, or falls back to a fresh template that Roblox will
     /// happily extend (absent properties simply get their default).
-    pub fn load(paths: &Paths) -> Gbs {
-        let path = file_location(paths);
+    pub fn load(paths: &Paths, backend: PlayerBackend) -> Gbs {
+        let path = file_location(paths, backend);
         match std::fs::read_to_string(&path) {
             Ok(raw) => {
                 if is_user_game_settings(&raw) {
@@ -172,8 +182,17 @@ impl Gbs {
     }
 
     /// Persists the document atomically (temp file + rename), like Froststrap.
-    pub fn save(&self, paths: &Paths) -> Result<(), String> {
-        let path = file_location(paths);
+    pub fn save(&self, paths: &Paths, backend: PlayerBackend) -> Result<(), String> {
+        let path = file_location(paths, backend);
+        if !cfg!(windows) && backend.is_mocktail_family() && !path.exists() {
+            // the Android client chooses its own app-data layout: writing a
+            // fresh file to a guessed path would never be read back
+            return Err(format!(
+                "{} not found yet; launch {} once so the client creates it",
+                path.display(),
+                backend.display_name()
+            ));
+        }
         if !self.raw.contains("</Properties>") {
             return Err("document is missing its UserGameSettings Properties block".to_string());
         }
@@ -188,7 +207,7 @@ impl Gbs {
     }
 
     /// Imports a UserGameSettings XML from `path`, replacing the current file.
-    pub fn import(path: &Path) -> Result<(), String> {
+    pub fn import(path: &Path, backend: PlayerBackend) -> Result<(), String> {
         let contents =
             std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         if !is_user_game_settings(&contents) {
@@ -197,7 +216,7 @@ impl Gbs {
                 path.display()
             ));
         }
-        let dest = file_location(paths::get());
+        let dest = file_location(paths::get(), backend);
         if let Some(dir) = dest.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         }
@@ -216,8 +235,8 @@ impl Gbs {
     /// Roblox overwrites this file on exit unless it is read-only
     /// (Froststrap's SetReadOnly), which is required for edited settings to
     /// actually stick.
-    pub fn set_read_only(read_only: bool) -> Result<(), String> {
-        let path = file_location(paths::get());
+    pub fn set_read_only(read_only: bool, backend: PlayerBackend) -> Result<(), String> {
+        let path = file_location(paths::get(), backend);
         if !path.exists() {
             return Ok(());
         }
@@ -243,8 +262,8 @@ impl Gbs {
         Ok(())
     }
 
-    pub fn is_read_only() -> bool {
-        file_location(paths::get())
+    pub fn is_read_only(backend: PlayerBackend) -> bool {
+        file_location(paths::get(), backend)
             .metadata()
             .map(|m| m.permissions().readonly())
             .unwrap_or(false)

@@ -9,12 +9,13 @@ use crate::http::Http;
 use crate::launch;
 use crate::lock::FileLock;
 use crate::logger;
+use crate::mocktail;
 use crate::packages::{self};
 use crate::paths::{self, Paths, DEFAULT_CHANNEL};
 use crate::progress;
 use crate::rejoin;
 use crate::sober;
-use crate::state::{ChannelChangeMode, Ctx, Settings};
+use crate::state::{ChannelChangeMode, Ctx, PlayerBackend, Settings};
 use crate::watcher;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,6 +33,7 @@ pub struct Bootstrapper<'a> {
     launch_args: String,
     forced_version: Option<String>,
     channel_override: Option<String>,
+    backend_override: Option<PlayerBackend>,
     force: bool,
     no_launch: bool,
     no_wait: bool,
@@ -57,6 +59,7 @@ impl<'a> Bootstrapper<'a> {
             launch_args,
             forced_version,
             channel_override: None,
+            backend_override: None,
             force,
             no_launch,
             no_wait,
@@ -66,6 +69,20 @@ impl<'a> Bootstrapper<'a> {
     pub fn with_channel_override(mut self, channel: Option<String>) -> Self {
         self.channel_override = channel;
         self
+    }
+
+    pub fn with_backend_override(mut self, backend: Option<PlayerBackend>) -> Self {
+        self.backend_override = backend;
+        self
+    }
+
+    /// The Linux Player backend for this run: an explicit --backend wins, then
+    /// the saved choice, then Sober (existing installs and headless first
+    /// launches never block on a choice; the GUI requires one separately).
+    fn player_backend(&self) -> PlayerBackend {
+        self.backend_override
+            .or_else(|| self.ctx.player_backend())
+            .unwrap_or(PlayerBackend::Sober)
     }
 
     fn is_studio(&self) -> bool {
@@ -90,10 +107,15 @@ impl<'a> Bootstrapper<'a> {
             self.ctx.save_state();
         }
 
-        // On Linux the player's client is entirely managed by Sober: skip the
-        // deployment check, version resolution, and all package machinery.
+        // On Linux the player's client is entirely managed by the selected
+        // backend (Sober by default): skip the deployment check, version
+        // resolution, and all package machinery.
         if !cfg!(windows) && !self.is_studio() {
-            return self.run_sober_flow();
+            let backend = self.player_backend();
+            return match backend {
+                PlayerBackend::Sober => self.run_sober_flow(),
+                backend => self.run_mocktail_flow(backend),
+            };
         }
 
         // On Windows the player runs from the stock install the official
@@ -180,7 +202,7 @@ impl<'a> Bootstrapper<'a> {
         }
 
         progress::set("Launching Roblox");
-        let Some(child) = launch::launch(self.paths, is_studio, &dir, &self.launch_args)? else {
+        let Some(child) = launch::launch(self.paths, is_studio, &dir, &self.launch_args, self.player_backend())? else {
             return Ok(());
         };
 
@@ -265,14 +287,14 @@ impl<'a> Bootstrapper<'a> {
 
         progress::set("Launching Roblox");
         let session_start = SystemTime::now();
-        let Some(child) = launch::launch(self.paths, false, &dir, &self.launch_args)? else {
+        let Some(child) = launch::launch(self.paths, false, &dir, &self.launch_args, PlayerBackend::Sober)? else {
             return Ok(());
         };
         let relaunch = move |paths: &'static Paths, uri: String| {
-            launch::launch(paths, false, &dir, &uri)?
+            launch::launch(paths, false, &dir, &uri, PlayerBackend::Sober)?
                 .ok_or_else(|| "client did not start".to_string())
         };
-        self.player_exit_tail(child, "RobloxPlayerBeta.exe", session_start, relaunch);
+        self.player_exit_tail(child, "RobloxPlayerBeta.exe", session_start, relaunch, PlayerBackend::Sober);
         Ok(())
     }
 
@@ -286,6 +308,7 @@ impl<'a> Bootstrapper<'a> {
         label: &'static str,
         session_start: SystemTime,
         relaunch: impl Fn(&'static Paths, String) -> Result<std::process::Child, String> + Send + 'static,
+        backend: PlayerBackend,
     ) {
         let paths = self.paths;
         let auto_rejoin = self.ctx.settings.auto_rejoin;
@@ -303,7 +326,7 @@ impl<'a> Bootstrapper<'a> {
                 std::thread::spawn(move || {
                     watcher::wait_for_exit(child, label);
                     let mut since = SystemTime::now();
-                    let dirs = rejoin::client_log_dirs(paths);
+                    let dirs = rejoin::client_log_dirs(paths, backend);
                     let mut attempt = || relaunch(paths, joined_uri.clone());
                     rejoin::reconnect_loop(
                         true,
@@ -325,7 +348,7 @@ impl<'a> Bootstrapper<'a> {
         watcher::wait_for_exit(child, label);
         if auto_rejoin && has_uri {
             let mut since = session_start;
-            let dirs = rejoin::client_log_dirs(paths);
+            let dirs = rejoin::client_log_dirs(paths, backend);
             let mut attempt = || relaunch(paths, joined_uri.clone());
             rejoin::reconnect_loop(
                 true,
@@ -357,7 +380,32 @@ impl<'a> Bootstrapper<'a> {
         let session_start = SystemTime::now();
         let child = sober::launch(&self.launch_args)?;
         let relaunch = |_: &'static Paths, uri: String| sober::launch(&uri);
-        self.player_exit_tail(child, "sober", session_start, relaunch);
+        self.player_exit_tail(child, "sober", session_start, relaunch, PlayerBackend::Sober);
+        Ok(())
+    }
+
+    /// Mocktail-family flow (Mocktail or Nightcap): the backend manages Roblox
+    /// itself, so like Sober this skips deployment and package handling.
+    fn run_mocktail_flow(&mut self, backend: PlayerBackend) -> Result<(), String> {
+        logger::info(&format!(
+            "Linux (Player): {} manages Roblox, skipping deployment check",
+            backend.display_name()
+        ));
+        mocktail::ensure_installed(backend)?;
+        mocktail::kill(backend);
+
+        self.ctx.state.is_first_launch = false;
+        self.ctx.save_state();
+
+        if self.no_launch {
+            logger::info("--no-launch given, skipping start");
+            return Ok(());
+        }
+
+        let session_start = SystemTime::now();
+        let child = mocktail::launch(backend, &self.launch_args)?;
+        let relaunch = move |_: &'static Paths, uri: String| mocktail::launch(backend, &uri);
+        self.player_exit_tail(child, backend.as_str(), session_start, relaunch, backend);
         Ok(())
     }
 

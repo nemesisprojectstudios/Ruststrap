@@ -29,6 +29,7 @@ mod lock;
 mod logger;
 mod manifest;
 mod memory;
+mod mocktail;
 mod packages;
 mod paths;
 mod processes;
@@ -49,6 +50,7 @@ struct Args {
     payload: Option<String>,
     channel: Option<String>,
     version: Option<String>,
+    backend: Option<state::PlayerBackend>,
     force: bool,
     no_launch: bool,
     no_wait: bool,
@@ -63,6 +65,7 @@ impl Default for Args {
             payload: None,
             channel: None,
             version: None,
+            backend: None,
             force: false,
             no_launch: false,
             no_wait: false,
@@ -114,6 +117,12 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     &mut i,
                     "--roblox-version",
                 )?);
+            }
+            "--backend" => {
+                let value = take_value(&mut inline_value, args, &mut i, "--backend")?;
+                parsed.backend = Some(state::PlayerBackend::parse(&value).ok_or_else(|| {
+                    format!("Unknown backend '{value}': expected sober, mocktail, or nightcap")
+                })?);
             }
             "--force" => parsed.force = true,
             "--no-launch" => parsed.no_launch = true,
@@ -211,6 +220,7 @@ Options:
   -s, --studio                   Launch Roblox Studio
       --channel <name>           Use the given Roblox release channel
       --roblox-version <hash>    Pin the Roblox client version
+      --backend <name>           Linux player backend: sober (default), mocktail, nightcap
       --game-shortcut <data>     Launch a game from shortcut data (placeId[;jobId[;accessCode]])
       --force                    Force a reinstallation of Roblox
       --no-launch                Install or update Roblox without launching it
@@ -287,7 +297,8 @@ fn main() {
         parsed.no_launch,
         parsed.no_wait,
     )
-    .with_channel_override(parsed.channel);
+    .with_channel_override(parsed.channel)
+    .with_backend_override(parsed.backend);
 
     if let Err(error) = bootstrapper.run() {
         logger::error(&format!("Bootstrapper failed: {error}"));

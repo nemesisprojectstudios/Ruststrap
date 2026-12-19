@@ -10,20 +10,41 @@ use crate::logger;
 use crate::paths::Paths;
 
 /// Location of Roblox's client storage file; Ruststrap only touches specific key
-/// values in it, like the stock bootstrapper does.
-fn app_storage_path(paths: &Paths) -> PathBuf {
+/// values in it, like the stock bootstrapper does. On Linux the location depends
+/// on the Player backend: Sober uses a fixed path, while the Mocktail family
+/// runs the Android client, whose app-data layout is located by file name.
+fn app_storage_path(
+    paths: &Paths,
+    backend: crate::state::PlayerBackend,
+) -> Option<PathBuf> {
     if cfg!(windows) {
-        paths.roblox.join("LocalStorage").join("appStorage.json")
+        Some(paths.roblox.join("LocalStorage").join("appStorage.json"))
     } else {
-        paths
-            .roblox
-            .join("data/sober/appData/LocalStorage/appStorage.json")
+        match backend {
+            crate::state::PlayerBackend::Sober => Some(
+                paths
+                    .roblox
+                    .join("data/sober/appData/LocalStorage/appStorage.json"),
+            ),
+            backend => crate::mocktail::find_in_android_data(backend, "appStorage.json"),
+        }
     }
 }
 
 /// Reapplied on every launch and after Roblox exits, because the client can reset it.
 pub fn apply(paths: &Paths, settings: &crate::state::Settings) {
-    let path = app_storage_path(paths);
+    let backend = if cfg!(windows) {
+        crate::state::PlayerBackend::Sober
+    } else {
+        settings.player_backend_or_sober()
+    };
+    let Some(path) = app_storage_path(paths, backend) else {
+        logger::info(&format!(
+            "appStorage.json not found for {} yet; skipping theme/background defaults",
+            backend.display_name()
+        ));
+        return;
+    };
     mutate(&path, |storage| {
         let background = if settings.background_app {
             "true"

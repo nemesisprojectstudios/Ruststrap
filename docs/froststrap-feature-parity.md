@@ -24,6 +24,15 @@ covered, deliberately rejected, and planned.
 | FastFlag allowlist checks + "Clean List" | Non-allowlisted flags are marked in the editor, warned about when added, and removable via `Clean non-allowlisted` (September 2025 allowlist) |
 | FastFlag profiles | Profile combo with Save / Load / Delete, compatible with Froststrap's `SavedFlagProfiles` files |
 | View all available Roblox channels | Settings → Channels → `Show available channels` probes every known channel live (Roblox has no public channel-list endpoint) |
+| Choice of Linux Player launcher | First-launch backend picker + Settings → Backend tile: Sober (default), Mocktail, or Nightcap; `--backend` CLI override |
+| Launcher-specific options | Settings shows the selected backend's own panel: Sober toggles, or Mocktail/Nightcap `config.yaml` options (Nightcap adds overlays, custom assets, input toggles) |
+
+## Linux backends
+
+Ruststrap drives three Linux Player backends; see `docs/linux-backends.md` for
+the Sober / Mocktail / Nightcap comparison, per-backend feature parity, and
+the options deliberately left out. Existing installs keep Sober automatically;
+only a true first launch requires an explicit choice.
 
 ## Won't be implemented (by design)
 

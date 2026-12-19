@@ -19,11 +19,12 @@ use crate::gbs;
 use crate::http::Http;
 use crate::logger;
 use crate::memory;
+use crate::mocktail;
 use crate::packages;
 use crate::paths::{self, DEFAULT_CHANNEL};
 use crate::progress;
 use crate::sober;
-use crate::state::Ctx;
+use crate::state::{Ctx, PlayerBackend};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -39,7 +40,7 @@ enum WorkerMsg {
         player: Option<String>,
         studio: Option<String>,
     },
-    SoberInstalled(bool),
+    BackendInstalled(PlayerBackend, bool),
     AppVersion(Option<String>),
     UserChannels {
         player: Option<String>,
@@ -162,8 +163,12 @@ struct RuststrapApp {
     app_latest: Option<String>,
     renaming: Option<String>,
     rename_buf: String,
-    sober_installed: bool,
+    /// Flatpak install state per Linux Player backend (index by PlayerBackend::slot).
+    installed: [bool; 3],
     sober_toggles: Vec<(&'static str, &'static str, bool)>,
+    mocktail_edits: MocktailEdits,
+    mocktail_edits_for: Option<PlayerBackend>,
+    mocktail_dirty: bool,
     flag_profiles: Vec<String>,
     profile_sel: String,
     profile_name: String,
@@ -206,6 +211,7 @@ const KNOWN_CHANNELS: [&str; 6] = [
 struct SettingsEdits {
     player_channel: String,
     studio_channel: String,
+    player_backend: String,
     channel_change_mode: String,
     cleaner_days: u32,
     max_threads: usize,
@@ -247,18 +253,167 @@ struct GbsEdits {
     vr: bool,
 }
 
+/// Typed view of the Mocktail-family config.yaml options Ruststrap exposes.
+/// Nightcap-only rows apply when the Nightcap backend is selected. Empty
+/// strings mean "leave the key at the backend default" (removed on save).
+#[derive(Default, Clone)]
+struct MocktailEdits {
+    fps_limit: String,
+    vsync: String,
+    graphics: String,
+    gamemode: String,
+    theme: String,
+    discord_rpc: bool,
+    hidpi: bool,
+    multithreaded: bool,
+    memory_limit_mb: u32,
+    overlay_fps: bool,
+    overlay_ping: bool,
+    overlay_location: bool,
+    assets_overlay: bool,
+    system_cursor: bool,
+    raw_mouse: bool,
+    close_on_leave: bool,
+}
+
+fn yaml_bool(value: Option<String>) -> bool {
+    value.is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+impl MocktailEdits {
+    fn load(backend: PlayerBackend) -> MocktailEdits {
+        let text = mocktail::load_config_text(backend);
+        let get = |path: &str| mocktail::config_get(&text, path);
+        MocktailEdits {
+            fps_limit: get("graphics.frame_rate_limit").unwrap_or_default(),
+            vsync: get("graphics.vsync").unwrap_or_default(),
+            graphics: get("graphics.backend").unwrap_or_default(),
+            gamemode: get("performance.gamemode").unwrap_or_default(),
+            theme: get("appearance.theme").unwrap_or_default(),
+            discord_rpc: yaml_bool(get("integrations.discord_rpc.enabled")),
+            hidpi: yaml_bool(get("window.high_dpi")),
+            multithreaded: yaml_bool(get("performance.multithreaded_rendering")),
+            memory_limit_mb: get("performance.memory_limit_mb")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            overlay_fps: yaml_bool(get("overlay.fps")),
+            overlay_ping: yaml_bool(get("overlay.ping")),
+            overlay_location: yaml_bool(get("overlay.location")),
+            assets_overlay: yaml_bool(get("assets.overlay")),
+            system_cursor: yaml_bool(get("input.system_cursor")),
+            raw_mouse: yaml_bool(get("input.raw_mouse")),
+            close_on_leave: yaml_bool(get("window.close_on_leave")),
+        }
+    }
+
+    /// Writes the edits into config.yaml, preserving comments, key order, and
+    /// unknown keys. Refuses to create the file: the backend writes its own
+    /// config on first launch, and Ruststrap only edits an existing one.
+    fn save(&self, backend: PlayerBackend) -> Result<(), String> {
+        if !mocktail::config_file(backend).exists() {
+            return Err(format!(
+                "no config.yaml yet; launch {} once first",
+                backend.display_name()
+            ));
+        }
+        let mut text = mocktail::load_config_text(backend);
+        let mut set = |path: &str, value: &str| {
+            if value.is_empty() {
+                text = mocktail::config_remove(&text, path);
+            } else {
+                text = mocktail::config_set(&text, path, value);
+            }
+        };
+        set("graphics.frame_rate_limit", &self.fps_limit);
+        set("graphics.vsync", &self.vsync);
+        set("graphics.backend", &self.graphics);
+        set("performance.gamemode", &self.gamemode);
+        set("appearance.theme", &self.theme);
+        set(
+            "integrations.discord_rpc.enabled",
+            if self.discord_rpc { "true" } else { "false" },
+        );
+        set("window.high_dpi", if self.hidpi { "true" } else { "false" });
+        set(
+            "performance.multithreaded_rendering",
+            if self.multithreaded { "true" } else { "false" },
+        );
+        if self.memory_limit_mb == 0 {
+            set("performance.memory_limit_mb", "");
+        } else {
+            let mb = self.memory_limit_mb.to_string();
+            set("performance.memory_limit_mb", &mb);
+        }
+        if backend == PlayerBackend::Nightcap {
+            set("overlay.fps", if self.overlay_fps { "true" } else { "false" });
+            set("overlay.ping", if self.overlay_ping { "true" } else { "false" });
+            set(
+                "overlay.location",
+                if self.overlay_location { "true" } else { "false" },
+            );
+            set(
+                "assets.overlay",
+                if self.assets_overlay { "true" } else { "false" },
+            );
+            set(
+                "input.system_cursor",
+                if self.system_cursor { "true" } else { "false" },
+            );
+            set("input.raw_mouse", if self.raw_mouse { "true" } else { "false" });
+            set(
+                "window.close_on_leave",
+                if self.close_on_leave { "true" } else { "false" },
+            );
+        }
+        mocktail::save_config_text(backend, &text)
+    }
+}
+
 fn gbs_bool_row(ui: &mut egui::Ui, label: &str, value: &mut bool, dirty: &mut bool) {
     if ui.checkbox(value, label).changed() {
         *dirty = true;
     }
 }
 
+/// Labeled combo for a MocktailEdits string field; empty value = backend default.
+fn edit_combo(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    value: &mut String,
+    options: &[(&'static str, &'static str)],
+    dirty: &mut bool,
+) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let selected = options
+            .iter()
+            .find(|(_, v)| *v == value.as_str())
+            .map(|(text, _)| (*text).to_string())
+            .unwrap_or_else(|| value.clone());
+        let changed = egui::ComboBox::from_id_salt(id)
+            .selected_text(selected)
+            .width(140.0)
+            .show_ui(ui, |ui| {
+                for (text, val) in options {
+                    ui.selectable_value(value, val.to_string(), *text);
+                }
+            })
+            .response
+            .changed();
+        if changed {
+            *dirty = true;
+        }
+    });
+}
+
 impl RuststrapApp {
     /// Re-reads GlobalBasicSettings from disk into the typed edit view.
     fn reload_gbs(&mut self) {
-        self.gbs = gbs::Gbs::load(paths::get());
-        self.gbs_exists = gbs::file_location(paths::get()).exists();
-        self.gbs_read_only = gbs::Gbs::is_read_only();
+        let backend = self.current_backend();
+        self.gbs = gbs::Gbs::load(paths::get(), backend);
+        self.gbs_exists = gbs::file_location(paths::get(), backend).exists();
+        self.gbs_read_only = gbs::Gbs::is_read_only(backend);
         self.gbs_save_error = None;
         self.gbs_dirty = false;
         let g = &self.gbs;
@@ -318,7 +473,7 @@ impl RuststrapApp {
 
     fn new(ctx: Ctx) -> RuststrapApp {
         let (tx, rx) = mpsc::channel();
-        let fflags = Self::load_flags();
+        let fflags = Self::load_flags(ctx.player_backend_or_sober());
         let mut sober_toggles = Vec::new();
         if !cfg!(windows) {
             let config = sober::load_config(paths::get());
@@ -330,6 +485,11 @@ impl RuststrapApp {
         let settings_edits = SettingsEdits {
             player_channel: ctx.settings.player_channel.clone(),
             studio_channel: ctx.settings.studio_channel.clone(),
+            player_backend: ctx
+                .player_backend()
+                .unwrap_or(PlayerBackend::Sober)
+                .as_str()
+                .to_string(),
             channel_change_mode: ctx.settings.channel_change_mode.clone(),
             cleaner_days: ctx.settings.cleaner_days,
             max_threads: ctx.settings.max_thread_download,
@@ -381,8 +541,15 @@ impl RuststrapApp {
             app_latest: None,
             renaming: None,
             rename_buf: String::new(),
-            sober_installed: !cfg!(windows) && sober::is_installed(),
+            installed: [
+                !cfg!(windows) && sober::is_installed(),
+                !cfg!(windows) && mocktail::is_installed(PlayerBackend::Mocktail),
+                !cfg!(windows) && mocktail::is_installed(PlayerBackend::Nightcap),
+            ],
             sober_toggles,
+            mocktail_edits: MocktailEdits::default(),
+            mocktail_edits_for: None,
+            mocktail_dirty: false,
             flag_profiles: Vec::new(),
             profile_sel: String::new(),
             profile_name: String::new(),
@@ -393,29 +560,56 @@ impl RuststrapApp {
         }
     }
 
-    // Flags live in ClientAppSettings.json on Windows; in Sober's
-    // config.json on Linux (Sober never reads ClientAppSettings).
-    fn load_flags() -> serde_json::Map<String, Value> {
+    // Flags live in ClientAppSettings.json on Windows; on Linux each backend
+    // keeps them in its own file (Sober's config.json, or the Mocktail
+    // family's fflags.json). The backend never reads ClientAppSettings.
+    fn load_flags(backend: PlayerBackend) -> serde_json::Map<String, Value> {
         if cfg!(windows) {
             fastflags::load_or_init(paths::get())
         } else {
-            sober::load_config(paths::get())
-                .get("fflags")
-                .and_then(|v| v.as_object())
-                .cloned()
-                .unwrap_or_default()
+            match backend {
+                PlayerBackend::Sober => sober::load_config(paths::get())
+                    .get("fflags")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default(),
+                backend => mocktail::load_fflags(backend),
+            }
         }
     }
 
+    /// The saved Linux Player backend (Sober when unset). Windows ignores it.
+    fn current_backend(&self) -> PlayerBackend {
+        self.shared
+            .try_lock()
+            .ok()
+            .map(|guard| guard.settings.player_backend_or_sober())
+            .unwrap_or(PlayerBackend::Sober)
+    }
+
+    /// True on a true first launch on Linux, before any backend was chosen.
+    fn needs_backend_picker(&self) -> bool {
+        if cfg!(windows) {
+            return false;
+        }
+        self.shared
+            .try_lock()
+            .ok()
+            .is_some_and(|guard| guard.player_backend().is_none())
+    }
+
     fn reload_flags(&mut self) {
-        self.fflags = Self::load_flags();
+        self.fflags = Self::load_flags(self.current_backend());
         self.flag_edits.clear();
         self.flag_selected.clear();
         self.flag_dirty = false;
         let (source, file) = if cfg!(windows) {
             ("file", fastflags::fflags_path(paths::get()))
         } else {
-            ("Sober config", sober::config_file(paths::get()))
+            match self.current_backend() {
+                PlayerBackend::Sober => ("Sober config", sober::config_file(paths::get())),
+                backend => ("backend fflags", mocktail::fflags_file(backend)),
+            }
         };
         logger::info(&format!(
             "Fast flags loaded: {} entries from {} ({})",
@@ -503,7 +697,7 @@ impl RuststrapApp {
                     Err(e) => self.dialog_error = Some(format!("Import failed: {e}")),
                 }
             }
-            FilePickTarget::RobloxImport => match gbs::Gbs::import(&file) {
+            FilePickTarget::RobloxImport => match gbs::Gbs::import(&file, self.current_backend()) {
                 Ok(()) => self.reload_gbs(),
                 Err(e) => logger::error(&format!("Failed to import Roblox settings: {e}")),
             },
@@ -591,24 +785,37 @@ impl RuststrapApp {
         }
     }
 
-    /// Installs Sober when missing (update=false) or updates it (update=true).
-    fn sober_job(&mut self, update: bool) {
-        let title = if update {
-            "Updating Sober"
-        } else {
-            "Installing Sober"
+    /// Installs the backend when missing (update=false) or updates it (update=true).
+    fn backend_job(&mut self, backend: PlayerBackend, update: bool) {
+        let title = match (backend, update) {
+            (PlayerBackend::Sober, true) => "Updating Sober",
+            (PlayerBackend::Sober, false) => "Installing Sober",
+            (PlayerBackend::Mocktail, true) => "Updating Mocktail",
+            (PlayerBackend::Mocktail, false) => "Installing Mocktail",
+            (PlayerBackend::Nightcap, true) => "Updating Nightcap",
+            (PlayerBackend::Nightcap, false) => "Installing Nightcap",
         };
         self.spawn_job(title, move |_, tx| {
             let outcome = if update {
-                sober::update()
+                match backend {
+                    PlayerBackend::Sober => sober::update(),
+                    backend => mocktail::update(backend),
+                }
             } else {
-                sober::ensure_installed()
+                match backend {
+                    PlayerBackend::Sober => sober::ensure_installed(),
+                    backend => mocktail::ensure_installed(backend),
+                }
             };
             match outcome {
                 Ok(()) => {}
                 Err(e) => logger::error(&format!("{title} failed: {e}")),
             }
-            let _ = tx.send(WorkerMsg::SoberInstalled(sober::is_installed()));
+            let installed = match backend {
+                PlayerBackend::Sober => sober::is_installed(),
+                backend => mocktail::is_installed(backend),
+            };
+            let _ = tx.send(WorkerMsg::BackendInstalled(backend, installed));
         });
     }
 
@@ -756,7 +963,9 @@ impl eframe::App for RuststrapApp {
                     self.latest_player = player;
                     self.latest_studio = studio;
                 }
-                WorkerMsg::SoberInstalled(installed) => self.sober_installed = installed,
+                WorkerMsg::BackendInstalled(backend, installed) => {
+                    self.installed[backend.slot()] = installed;
+                }
                 WorkerMsg::AppVersion(latest) => self.app_latest = latest,
                 WorkerMsg::UserChannels { player, studio } => {
                     self.user_channel_player = player;
@@ -768,6 +977,13 @@ impl eframe::App for RuststrapApp {
                     self.handle_file_pick(target, file);
                 }
             }
+        }
+
+        // a true first launch must pick a backend before anything else
+        if self.needs_backend_picker() {
+            egui::CentralPanel::default_margins()
+                .show(root, |ui| self.backend_picker_page(ui));
+            return;
         }
 
         egui::Panel::left("nav").resizable(false).show(root, |ui| {
@@ -802,7 +1018,10 @@ impl eframe::App for RuststrapApp {
                 ui.add_space(4.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let busy = self.busy.load(Ordering::SeqCst);
-                    let dirty = self.flag_dirty || self.gbs_dirty || self.settings_dirty;
+                    let dirty = self.flag_dirty
+                        || self.gbs_dirty
+                        || self.settings_dirty
+                        || self.mocktail_dirty;
                     if ui
                         .add_enabled(
                             !busy,
@@ -875,6 +1094,51 @@ impl eframe::App for RuststrapApp {
 }
 
 impl RuststrapApp {
+    /// First-launch gate: the user must pick a Linux Player backend.
+    fn backend_picker_page(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Choose your Roblox backend");
+        ui.add_space(8.0);
+        ui.label(
+            "On Linux, Roblox runs through an external launcher. Pick one to continue; you can switch later in Settings.",
+        );
+        ui.add_space(16.0);
+        for backend in PlayerBackend::ALL {
+            let description = match backend {
+                PlayerBackend::Sober => {
+                    "Default. Flatpak from Flathub, with GameMode, Discord RPC and per-app options."
+                }
+                PlayerBackend::Mocktail => {
+                    "Flatpak from Flathub. Configurable frame-rate cap, vsync, graphics backend and more."
+                }
+                PlayerBackend::Nightcap => {
+                    "A patched Mocktail fork tuned for desktop play: overlays, custom assets, input options."
+                }
+            };
+            ui.vertical(|ui| {
+                if ui
+                    .add_sized(BUTTON_SIZE, egui::Button::new(backend.display_name()))
+                    .clicked()
+                {
+                    self.choose_backend(backend);
+                }
+                ui.weak(description);
+            });
+            ui.add_space(8.0);
+        }
+    }
+
+    fn choose_backend(&mut self, backend: PlayerBackend) {
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.settings.player_backend = backend.as_str().to_string();
+            guard.save_settings();
+        }
+        self.settings_edits.player_backend = backend.as_str().to_string();
+        logger::info(&format!(
+            "Player backend set to {}",
+            backend.display_name()
+        ));
+    }
+
     fn home_page(&mut self, ui: &mut egui::Ui) {
         let linux_player = !cfg!(windows);
         ui.heading("Roblox");
@@ -907,7 +1171,10 @@ impl RuststrapApp {
             );
         });
         if linux_player {
-            ui.label("Player is managed by Sober on Linux (Flatpak).");
+            ui.label(format!(
+                "Player is managed by {} on Linux (Flatpak).",
+                self.current_backend().display_name()
+            ));
         }
 
         ui.add_space(16.0);
@@ -987,26 +1254,28 @@ impl RuststrapApp {
         }
 
         if !cfg!(windows) {
+            let backend = self.current_backend();
             ui.add_space(16.0);
             ui.separator();
             ui.add_space(8.0);
-            ui.heading("Sober");
+            ui.heading(backend.display_name());
             let busy = self.busy.load(Ordering::SeqCst);
-            ui.label(if self.sober_installed {
-                "Sober is installed"
+            let is_installed = self.installed[backend.slot()];
+            ui.label(if is_installed {
+                format!("{} is installed", backend.display_name())
             } else {
-                "Sober is not installed"
+                format!("{} is not installed", backend.display_name())
             });
-            let label = if self.sober_installed {
-                "Update Sober"
+            let label = if is_installed {
+                format!("Update {}", backend.display_name())
             } else {
-                "Install Sober"
+                format!("Install {}", backend.display_name())
             };
             if ui
                 .add_enabled(!busy, egui::Button::new(label).min_size(BUTTON_SIZE.into()))
                 .clicked()
             {
-                self.sober_job(self.sober_installed);
+                self.backend_job(backend, is_installed);
             }
         }
 
@@ -1027,9 +1296,19 @@ impl RuststrapApp {
 
     fn fast_flags_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("Fast Flags");
-        ui.label(
-            "Applies to the Roblox client. On Linux, flag values are converted for Sober's config.",
-        );
+        if cfg!(windows) {
+            ui.label("Applies to the Roblox client.");
+        } else {
+            match self.current_backend() {
+                PlayerBackend::Sober => ui.label(
+                    "Applies to the Roblox client. On Linux, flag values are converted for Sober's config.",
+                ),
+                backend => ui.label(format!(
+                    "Applies to the Roblox client. On Linux, flags are written to {}'s fflags.json.",
+                    backend.display_name()
+                )),
+            };
+        }
         ui.add_space(8.0);
 
         let json =
@@ -1781,7 +2060,7 @@ impl RuststrapApp {
         if self.gbs_init {
             self.save_gbs();
         }
-        self.save_sober_toggles();
+        self.save_backend_settings();
         self.save_settings_edits();
     }
 
@@ -1796,6 +2075,11 @@ impl RuststrapApp {
         self.settings_edits = SettingsEdits {
             player_channel: guard.settings.player_channel.clone(),
             studio_channel: guard.settings.studio_channel.clone(),
+            player_backend: guard
+                .settings
+                .player_backend_or_sober()
+                .as_str()
+                .to_string(),
             channel_change_mode: guard.settings.channel_change_mode.clone(),
             cleaner_days: guard.settings.cleaner_days,
             max_threads: guard.settings.max_thread_download,
@@ -1808,6 +2092,12 @@ impl RuststrapApp {
         };
         drop(guard);
         self.settings_dirty = false;
+        let backend = self.current_backend();
+        if backend.is_mocktail_family() {
+            self.mocktail_edits = MocktailEdits::load(backend);
+            self.mocktail_edits_for = Some(backend);
+        }
+        self.mocktail_dirty = false;
         logger::info("Unsaved changes reverted");
     }
 
@@ -1828,6 +2118,11 @@ impl RuststrapApp {
             .to_ascii_lowercase();
         guard.settings.player_channel = player_channel.clone();
         guard.settings.studio_channel = studio_channel;
+        if !cfg!(windows) {
+            if let Some(backend) = PlayerBackend::parse(&self.settings_edits.player_backend) {
+                guard.settings.player_backend = backend.as_str().to_string();
+            }
+        }
         let mode = match self
             .settings_edits
             .channel_change_mode
@@ -1852,10 +2147,12 @@ impl RuststrapApp {
         if !self.settings_edits.theme.trim().is_empty() {
             guard.settings.theme = self.settings_edits.theme.trim().to_string();
         }
+        let backend = guard.settings.player_backend_or_sober();
         guard.save_settings();
         drop(guard);
         #[cfg(not(windows))]
-        {
+        if backend == PlayerBackend::Sober {
+            // Sober reads the player channel from its own config.json
             if let Err(e) = Self::set_sober_channel(&player_channel) {
                 logger::error(&format!("Failed to sync Sober channel: {e}"));
             }
@@ -1899,6 +2196,31 @@ impl RuststrapApp {
         self.fflags.insert(new_key, Value::String(value));
         self.flag_dirty = true;
         logger::info("Flag renamed");
+    }
+
+    /// Routes the backend-specific options save to the selected backend.
+    fn save_backend_settings(&mut self) {
+        if cfg!(windows) {
+            return;
+        }
+        match self.current_backend() {
+            PlayerBackend::Sober => self.save_sober_toggles(),
+            backend => self.save_mocktail_edits(backend),
+        }
+    }
+
+    fn save_mocktail_edits(&mut self, backend: PlayerBackend) {
+        if self.mocktail_edits_for != Some(backend) {
+            // never loaded for this backend; writing defaults would clobber
+            return;
+        }
+        match self.mocktail_edits.save(backend) {
+            Ok(()) => {
+                self.mocktail_dirty = false;
+                logger::info(&format!("{} settings saved", backend.display_name()));
+            }
+            Err(e) => logger::error(&format!("Failed to save {} settings: {e}", backend.display_name())),
+        }
     }
 
     fn save_sober_toggles(&mut self) {
@@ -1950,25 +2272,36 @@ impl RuststrapApp {
                 Err(e) => logger::error(&format!("Failed to save fast flags: {e}")),
             }
         } else {
-            // Sober reads flags from its config.json; write them there with typed values
-            let mut config = sober::load_config(paths::get());
-            let container = config
-                .entry("fflags")
-                .or_insert_with(|| Value::Object(serde_json::Map::new()));
-            if !container.is_object() {
-                *container = Value::Object(serde_json::Map::new());
-            }
-            let fflags = container.as_object_mut().expect("just ensured object");
-            for (key, value) in &self.fflags {
-                let as_str = match value {
-                    Value::String(inner) => inner.clone(),
-                    other => other.to_string(),
-                };
-                fflags.insert(key.clone(), fastflags::coerce_flag(&as_str));
-            }
-            match sober::save_config(paths::get(), &config) {
-                Ok(()) => logger::info("Fast flags saved to Sober config"),
-                Err(e) => logger::error(&format!("Failed to save fast flags: {e}")),
+            match self.current_backend() {
+                PlayerBackend::Sober => {
+                    // Sober reads flags from its config.json; write them there with typed values
+                    let mut config = sober::load_config(paths::get());
+                    let container = config
+                        .entry("fflags")
+                        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                    if !container.is_object() {
+                        *container = Value::Object(serde_json::Map::new());
+                    }
+                    let fflags = container.as_object_mut().expect("just ensured object");
+                    for (key, value) in &self.fflags {
+                        let as_str = match value {
+                            Value::String(inner) => inner.clone(),
+                            other => other.to_string(),
+                        };
+                        fflags.insert(key.clone(), fastflags::coerce_flag(&as_str));
+                    }
+                    match sober::save_config(paths::get(), &config) {
+                        Ok(()) => logger::info("Fast flags saved to Sober config"),
+                        Err(e) => logger::error(&format!("Failed to save fast flags: {e}")),
+                    }
+                }
+                backend => match mocktail::save_fflags(backend, &self.fflags) {
+                    Ok(()) => logger::info(&format!(
+                        "Fast flags saved to {} fflags.json",
+                        backend.display_name()
+                    )),
+                    Err(e) => logger::error(&format!("Failed to save fast flags: {e}")),
+                },
             }
         }
     }
@@ -1980,7 +2313,15 @@ impl RuststrapApp {
         }
         ui.heading("Roblox settings");
         if !self.gbs_exists {
-            ui.weak("File not found yet; saving creates a fresh one.");
+            let backend = self.current_backend();
+            if !cfg!(windows) && backend.is_mocktail_family() {
+                ui.weak(format!(
+                    "Not found yet; launch {} once so the client creates it.",
+                    backend.display_name()
+                ));
+            } else {
+                ui.weak("File not found yet; saving creates a fresh one.");
+            }
         }
         ui.add_space(8.0);
 
@@ -2036,7 +2377,7 @@ impl RuststrapApp {
                 .clicked()
             {
                 open_folder(
-                    gbs::file_location(paths::get())
+                    gbs::file_location(paths::get(), self.current_backend())
                         .parent()
                         .map(std::path::Path::to_path_buf)
                         .unwrap_or_default(),
@@ -2052,7 +2393,7 @@ impl RuststrapApp {
             )
             .changed()
         {
-            match gbs::Gbs::set_read_only(read_only) {
+            match gbs::Gbs::set_read_only(read_only, self.current_backend()) {
                 Ok(()) => {
                     self.gbs_read_only = read_only;
                     logger::info(&format!("Roblox settings file read-only: {read_only}"));
@@ -2411,7 +2752,7 @@ impl RuststrapApp {
             self.gbs_save_error = Some(e);
         } else {
             let doc = gbs::Gbs { raw: g.raw };
-            match doc.save(paths::get()) {
+            match doc.save(paths::get(), self.current_backend()) {
                 Ok(()) => {
                     self.gbs_dirty = false;
                     self.gbs_save_error = None;
@@ -2424,10 +2765,7 @@ impl RuststrapApp {
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("Settings");
         ui.add_space(8.0);
-        tile_grid(
-            ui,
-            self,
-            vec![
+        let mut tiles: Vec<(&'static str, TileBody<RuststrapApp>)> = vec![
                 (
                     "Channels",
                     Box::new(|ui: &mut egui::Ui, g: &mut RuststrapApp| {
@@ -2540,8 +2878,38 @@ impl RuststrapApp {
                         });
                     }),
                 ),
-            ],
-        );
+        ];
+        if !cfg!(windows) {
+            tiles.push((
+                "Backend",
+                Box::new(|ui: &mut egui::Ui, g: &mut RuststrapApp| {
+                    ui.label("Linux Player backend");
+                    let current = PlayerBackend::parse(&g.settings_edits.player_backend)
+                        .unwrap_or(PlayerBackend::Sober);
+                    let changed = egui::ComboBox::from_id_salt("player-backend")
+                        .selected_text(current.display_name())
+                        .width(140.0)
+                        .show_ui(ui, |ui| {
+                            for backend in PlayerBackend::ALL {
+                                ui.selectable_value(
+                                    &mut g.settings_edits.player_backend,
+                                    backend.as_str().to_string(),
+                                    backend.display_name(),
+                                );
+                            }
+                        })
+                        .response
+                        .changed();
+                    if changed {
+                        g.settings_dirty = true;
+                    }
+                    ui.weak(
+                        "Applies to the Roblox Player on Linux. Studio and Windows are unaffected; switching does not uninstall the other launchers.",
+                    );
+                }),
+            ));
+        }
+        tile_grid(ui, self, tiles);
 
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -2573,7 +2941,7 @@ impl RuststrapApp {
             self.import_dialog_open = open;
         }
 
-        if !cfg!(windows) {
+        if !cfg!(windows) && self.current_backend() == PlayerBackend::Sober {
             ui.add_space(16.0);
             ui.separator();
             ui.add_space(8.0);
@@ -2628,6 +2996,132 @@ impl RuststrapApp {
             });
         }
 
+        if !cfg!(windows) && self.current_backend().is_mocktail_family() {
+            let backend = self.current_backend();
+            ui.add_space(16.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.heading(format!("{} settings", backend.display_name()));
+            if self.mocktail_edits_for != Some(backend) {
+                self.mocktail_edits = MocktailEdits::load(backend);
+                self.mocktail_edits_for = Some(backend);
+            }
+            let config_exists = mocktail::config_file(backend).exists();
+            if !config_exists {
+                ui.weak(format!(
+                    "No config.yaml yet; launch {} once, then these options become editable.",
+                    backend.display_name()
+                ));
+            }
+            let busy = self.busy.load(Ordering::SeqCst);
+            let edits = &mut self.mocktail_edits;
+            let dirty = &mut self.mocktail_dirty;
+            edit_combo(
+                ui,
+                "mt-fps-limit",
+                "Frame-rate cap",
+                &mut edits.fps_limit,
+                &[("Roblox default", ""), ("Match display", "display"), ("Unlimited", "unlimited")],
+                dirty,
+            );
+            edit_combo(
+                ui,
+                "mt-vsync",
+                "VSync",
+                &mut edits.vsync,
+                &[("Backend default", ""), ("Auto", "auto"), ("On", "on"), ("Off", "off")],
+                dirty,
+            );
+            edit_combo(
+                ui,
+                "mt-graphics",
+                "Graphics backend",
+                &mut edits.graphics,
+                &[("Backend default", ""), ("Vulkan", "direct-vulkan"), ("OpenGL", "opengl")],
+                dirty,
+            );
+            edit_combo(
+                ui,
+                "mt-gamemode",
+                "GameMode",
+                &mut edits.gamemode,
+                &[("Backend default", ""), ("Auto", "auto"), ("On", "on"), ("Off", "off")],
+                dirty,
+            );
+            edit_combo(
+                ui,
+                "mt-theme",
+                "Theme",
+                &mut edits.theme,
+                &[
+                    ("Backend default", ""),
+                    ("Roblox account", "roblox"),
+                    ("Dark", "dark"),
+                    ("Light", "light"),
+                    ("System", "system"),
+                ],
+                dirty,
+            );
+            gbs_bool_row(ui, "Discord RPC", &mut edits.discord_rpc, dirty);
+            gbs_bool_row(ui, "HiDPI", &mut edits.hidpi, dirty);
+            gbs_bool_row(ui, "Multithreaded rendering", &mut edits.multithreaded, dirty);
+            ui.horizontal(|ui| {
+                ui.label("Memory limit (MiB, 0 = off)");
+                if ui
+                    .add(egui::Slider::new(&mut edits.memory_limit_mb, 0..=16384))
+                    .changed()
+                {
+                    *dirty = true;
+                }
+            });
+            if backend == PlayerBackend::Nightcap {
+                ui.separator();
+                gbs_bool_row(ui, "FPS overlay", &mut edits.overlay_fps, dirty);
+                gbs_bool_row(ui, "Ping overlay", &mut edits.overlay_ping, dirty);
+                gbs_bool_row(ui, "Server location overlay", &mut edits.overlay_location, dirty);
+                gbs_bool_row(ui, "Custom assets overlay", &mut edits.assets_overlay, dirty);
+                gbs_bool_row(ui, "System cursor theme", &mut edits.system_cursor, dirty);
+                gbs_bool_row(ui, "Raw mouse input", &mut edits.raw_mouse, dirty);
+                gbs_bool_row(ui, "Close on leave", &mut edits.close_on_leave, dirty);
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        !busy && config_exists,
+                        egui::Button::new(format!("Save {} settings", backend.display_name()))
+                            .min_size(BUTTON_SIZE.into()),
+                    )
+                    .clicked()
+                {
+                    let edits = self.mocktail_edits.clone();
+                    self.spawn_job("Saving backend settings", move |_, _| {
+                        match edits.save(backend) {
+                            Ok(()) => logger::info(&format!(
+                                "{} settings saved",
+                                backend.display_name()
+                            )),
+                            Err(e) => logger::error(&format!(
+                                "Failed to save {} settings: {e}",
+                                backend.display_name()
+                            )),
+                        }
+                    });
+                    self.mocktail_dirty = false;
+                }
+                if ui
+                    .add_sized(BUTTON_SIZE, egui::Button::new("Open file location"))
+                    .clicked()
+                {
+                    let folder = mocktail::config_file(backend)
+                        .parent()
+                        .map(std::path::Path::to_path_buf)
+                        .unwrap_or_default();
+                    open_folder(folder);
+                }
+            });
+        }
+
         ui.add_space(16.0);
         ui.separator();
         ui.add_space(8.0);
@@ -2644,7 +3138,12 @@ impl RuststrapApp {
             {
                 self.spawn_job("Cleaning", |shared, _| {
                     if let Ok(guard) = shared.lock() {
-                        crate::cleaner::clean_now(paths::get(), guard.settings.cleaner_days.max(1));
+                        let backend = guard.settings.player_backend_or_sober();
+                        crate::cleaner::clean_now(
+                            paths::get(),
+                            guard.settings.cleaner_days.max(1),
+                            backend,
+                        );
                     }
                 });
             }

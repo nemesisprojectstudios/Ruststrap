@@ -17,18 +17,25 @@ const EARLY_EXIT_WINDOW: Duration = Duration::from_secs(15);
 
 /// Launches the game and returns a handle to wait on (None when the process
 /// detached). The returned `Option<Child>` is None for Windows Store-style launches.
+/// `backend` selects the Linux Player launcher and is ignored elsewhere.
 pub fn launch(
     paths: &'static Paths,
     is_studio: bool,
     version_dir: &Path,
     launch_args: &str,
+    backend: crate::state::PlayerBackend,
 ) -> Result<Option<Child>, String> {
     if cfg!(windows) {
         run_windows_client(paths, version_dir, is_studio, launch_args)
     } else if is_studio {
         launch_studio_via_wine(paths, version_dir, launch_args)
     } else {
-        crate::sober::launch(launch_args).map(Some)
+        match backend {
+            crate::state::PlayerBackend::Sober => {
+                crate::sober::launch(launch_args).map(Some)
+            }
+            backend => crate::mocktail::launch(backend, launch_args).map(Some),
+        }
     }
 }
 

@@ -27,11 +27,16 @@ const MAX_REJOINS: u32 = 3;
 const TAIL_BYTES: u64 = 96 * 1024;
 
 /// Directories where the active client writes its per-session logs.
-pub fn client_log_dirs(paths: &Paths) -> Vec<PathBuf> {
+pub fn client_log_dirs(paths: &Paths, backend: crate::state::PlayerBackend) -> Vec<PathBuf> {
     if cfg!(windows) {
         vec![paths.roblox.join("logs")]
     } else {
-        vec![crate::sober::data_dir(paths).join("data/sober/sober_logs")]
+        match backend {
+            crate::state::PlayerBackend::Sober => {
+                vec![crate::sober::data_dir(paths).join("data/sober/sober_logs")]
+            }
+            backend => vec![crate::mocktail::logs_dir(backend)],
+        }
     }
 }
 
